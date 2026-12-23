@@ -35,8 +35,9 @@ import alpha_blend_unlimited as abu
 import operation_grid as og
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REFERENCE = os.path.join(HERE, 'results', 'LG_reproducibility', 'LG_checks_reference.pickle')
-FIG_DIR = os.path.join(HERE, '..', 'talk_2026-12', 'figures_LG_evidence')
+REFERENCE = os.path.join(HERE, abr.RESULTS_ROOT, 'LG_reproducibility', 'LG_checks_reference.pickle')
+FIG_DIR = (os.path.join(HERE, '..', 'talk_2026-12', 'figures_LG_evidence') if abr.RESULTS_ROOT == 'results'
+           else os.path.join(HERE, abr.RESULTS_ROOT, 'figures', 'LG_evidence'))
 POOLS = [('Urban', 'QUICK'), ('HighRise', 'QUICK'), ('LowRise', 'QUICK'), ('Countryside', 'QUICK'), ('LowRise', 'FULL')]
 ANCHOR = 'G0-01'
 HOLDOUT = 'draws_fresh'                         # 10000 draws, seed 777, not used by any search

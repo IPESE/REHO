@@ -8,9 +8,10 @@ Three generic functions on top of REHO:
 | `diverse_configs/challenge_configurations.py` | `challenge_configurations_under_uncertainty()` | Paired Monte Carlo (all uncertain parameters) on that dataframe: CAPEX-TOTEX / CAPEX-SS (median, 95 % interval, clouds, clouds per context operation), probabilistic ranking of the designs on TOTEX, SS and GU separately (shown), choice on TOTEX only, regret, adaptability and lock-in. |
 | `diverse_configs/price_robust_blend.py` | `blend_under_price_uncertainty()`, `reduce_price_band()` | Monte Carlo on the electricity prices only (RT, FI; other parameters at their median): TOTEX / SS band per design, blends of designs that trade mean TOTEX against the width ΔT of the 95 % TOTEX band, around A = TOTEX optimum. |
 
-Notebooks in `diverse_configs/`:
-- `generate_config_cases.ipynb`: any district (`CASE`), lever set (`LEVER_SET`), N (`N_MAX`), comfort penalty; then the price-band analysis.
-- `generate_config_test_LowRise10.ipynb`: first test (10 Low-Rise buildings, REHO default comfort penalty).
+Notebooks in `diverse_configs/` (run in this order):
+- `01_how_to_generate_configurations.ipynb`: every REHO result from scratch (4 QUICK district pools, LowRise pools for the storage and the PV/HP list, Monte Carlo, operation grid, L/G sweeps); `RUN = True` starts REHO (about 11–12 h), each step skips what exists.
+- `02_results_plots_LG_4districts.ipynb`: figures and tables of the L/G analysis from the files of 01 (no REHO).
+- `03_reproduce_LG_checks.ipynb`: verification only; recomputes everything without REHO and compares with the numbers of 2026-12-17 (`results/LG_reproducibility/LG_reference_values.json`).
 
 ## Settings that matter for the results
 
@@ -57,14 +58,23 @@ Notebooks in `diverse_configs/`:
 - `../uncertainty/energy_storage_parameters.xlsx` + `energy_storage_distributions.py`: uncertainty distributions
 - `../uncertainty_postprocess.py`: Monte-Carlo pipeline (`get_results`, `sample_uncertainty_draws`, `compute_uncertain_economics`)
 
-## Run
+## Reproduce the results from scratch
 
-Open a notebook in `diverse_configs/` and run it top to bottom; an interrupted run resumes where it stopped.
-Each set of inputs writes to its own folder (`out_dir`); a folder refuses to be reused with other buildings, weather,
-costs, reference context, decomposition settings or comfort penalty.
+Needed: Python 3.12; this REHO (`pip install -e .` from the repository root, see Setup); AMPL with the Gurobi module
+(`ampl-module-gurobi` 20260908 = Gurobi 13.0.3) and a licence; pandas 3.0.5, numpy 2.1.3, scipy 1.18.1, matplotlib 3.11.1,
+plotly 7.0.0, amplpy 0.15.2, jupyter. Nothing from `results/` is needed except the inputs listed above (in git).
 
-- Quick lever set (16 pool designs): about 32 + 3N optimisations, 35–40 min per 10-building district with Gurobi.
-  Current results: `diverse_configs/results/<district>10_quick_cp0.01/`.
-- Full lever set (42 pool designs): about 84 + 3N optimisations (≈ 2.5 h).
+1. `01_how_to_generate_configurations.ipynb`: set `RUN = True`, run all cells. Output folder `diverse_configs/results_repro/`.
+2. `02_results_plots_LG_4districts.ipynb`: set `GENGFU_RESULTS_ROOT = 'results_repro'` in the first code cell, run all.
+3. `03_reproduce_LG_checks.ipynb`: same root, `RUN = True`; it lists every number and the tolerance it meets.
+
+What to expect:
+- Same Gurobi version and the solver settings of `generate_config.DEFAULT_REHO` (threads 20, seed 0, MIP gap 1e-4; the
+  settings of the original runs, made explicit) and the same CPU type: the same numbers (tier *same machine*, 1e-9).
+  Two REHO runs with the same inputs on the reference PC give identical results (checked 2026-12-23).
+- Another Gurobi version or CPU: costs within the MIP gap; a degenerate optimum can give another design or dispatch,
+  and then the selection (G-codes) and blend weights can differ. The conclusions are compared at the reported precision.
+- Every REHO input of a folder (buildings, weather, costs, decomposition, comfort penalty, solver settings) is stored in
+  its `settings.pickle` with the package versions; a folder refuses to be reused with other inputs.
 
 Results are not versioned (`scripts/` is ignored by git); add changes to the code with `git add -f`.

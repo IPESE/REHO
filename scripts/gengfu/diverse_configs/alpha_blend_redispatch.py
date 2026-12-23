@@ -36,7 +36,10 @@ import operation_grid as og
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.abspath(os.path.join(HERE, '..', '..'))
-CASES = {'storage': 'results/LowRise10_unc_storage', 'PVHP': 'results/LowRise10_unc_PVHP_g4fix'}
+# results folder (relative to this file): 'results' = the original runs; notebooks 01-03 set GENGFU_RESULTS_ROOT
+# before importing, e.g. 'results_repro' for a run from scratch
+RESULTS_ROOT = os.environ.get('GENGFU_RESULTS_ROOT', 'results')
+CASES = {'storage': f'{RESULTS_ROOT}/LowRise10_unc_storage', 'PVHP': f'{RESULTS_ROOT}/LowRise10_unc_PVHP_g4fix'}
 ANCHOR = 'G0-01'
 ALIASES = {'normal': 'normal', 'log-normal': 'lognormal', 'lognormal': 'lognormal', 'log normal': 'lognormal',
            'uniform': 'uniform', 'triangular': 'triangular'}

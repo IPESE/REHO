@@ -183,7 +183,8 @@ _COMMON_OPTIONS = {
 }
 
 
-def create_ampl_session(solver, print_logs=True, options=None, evals=(), fallback_to_modules=True, solver_threads=None):
+def create_ampl_session(solver, print_logs=True, options=None, evals=(), fallback_to_modules=True, solver_threads=None,
+                        solver_seed=None, solver_mipgap=None):
     """Create and configure an AMPL session.
 
     The license is resolved in this order:
@@ -208,7 +209,12 @@ def create_ampl_session(solver, print_logs=True, options=None, evals=(), fallbac
         but unusable. Default is True.
     solver_threads : int, optional
         Maximum number of threads of the solver, applied to Gurobi only. Default
-        is None, which lets the solver decide.
+        is None, which lets the solver decide (all cores: the search path, and so a
+        degenerate optimum, then depends on the machine).
+    solver_seed : int, optional
+        Gurobi random seed (``seed``). Default None = Gurobi's default (0).
+    solver_mipgap : float, optional
+        Gurobi relative MIP gap (``mipgap``). Default None = Gurobi's default (1e-4).
 
     Returns
     -------
@@ -237,6 +243,10 @@ def create_ampl_session(solver, print_logs=True, options=None, evals=(), fallbac
         gurobi_options = "NodeFileStart=0.5 IntFeasTol=1e-6"
         if solver_threads:
             gurobi_options += f" threads={int(solver_threads)}"
+        if solver_seed is not None:
+            gurobi_options += f" seed={int(solver_seed)}"
+        if solver_mipgap is not None:
+            gurobi_options += f" mipgap={float(solver_mipgap):g}"
         ampl.eval(f"option gurobi_options '{gurobi_options}';")
 
     for statement in evals:

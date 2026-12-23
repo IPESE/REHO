@@ -34,7 +34,8 @@ import alpha_blend_unlimited as abu
 import plot_LG_evidence as ev
 import plot_results as pr
 
-FIG_DIR = os.path.join(rc.HERE, '..', 'talk_2026-12', 'figures_LG_slide1617_compare')
+FIG_DIR = (os.path.join(rc.HERE, '..', 'talk_2026-12', 'figures_LG_slide1617_compare') if abr.RESULTS_ROOT == 'results'
+           else os.path.join(rc.HERE, abr.RESULTS_ROOT, 'figures', 'LG_slide1617_compare'))
 YLIM = {'cloud': (0, 72), 'profile': (0, 55)}       # as in the slides
 SLIDE = {'cloud': 'slide16', 'profile': 'slide17'}
 ANCHOR = 'G0-01'

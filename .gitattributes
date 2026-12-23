@@ -1,0 +1,5 @@
+# 2026-12-23: LF in every checkout, so the code sha256 of the reproducibility manifest is the same
+scripts/gengfu/**/*.py text eol=lf
+scripts/gengfu/**/*.ipynb text eol=lf
+scripts/uncertainty/*.py text eol=lf
+scripts/uncertainty_postprocess.py text eol=lf

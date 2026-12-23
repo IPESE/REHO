@@ -161,6 +161,9 @@ def make_district(case_dir, store_dir, qb_file):
     qbd = gc.load_buildings(S['district'], qb_file, buildings=S['egids'])
     cfg = {**gc.DEFAULT_REHO, 'cluster': S['cluster'], 'DW_params': S['DW_params'],
            'comfort_penalty': S['comfort_penalty']}
+    # solver settings of the case; folders made before 2026-12-23 have none: they ran with the Gurobi defaults on the
+    # 20-core PC, which are the explicit values of gc.DEFAULT_REHO
+    cfg['method'] = {**gc.DEFAULT_REHO['method'], **S.get('solver', {})}
     os.makedirs(store_dir, exist_ok=True)
     return gc.District(S['district'], qbd, store_dir, S['reference_context'], S['tech'], cfg)
 
@@ -192,6 +195,42 @@ def job_list(plan, gpts, vpts, representative=REPRESENTATIVE, validation_designs
                 jobs += [dict(case=case, design=od, point=p, RT=float(r['RT']), FI=float(r['FI']), stage='validation')
                          for p, r in vpts.iterrows()]
     return pd.DataFrame(jobs)
+
+
+def run_all(case_dirs, qb_file, refine=None, n_runs=1000, seed=42, levels_case=None, validation_designs=('G0-01', 'G0-02'),
+            tag='_refined_all', run_reho=True):
+    """Operation grid of the given pools from scratch: REHO fix_units runs on the RT x FI nodes (resumable, one store
+    per owner case), then operation_grid_n<n>_s<seed>_<case><tag>.pickle per case (never overwritten).
+
+    case_dirs : {case: pool folder}; the first case owns designs with identical fix tables (run once).
+    refine : {case: 'all' | 'rsoc' | None}: RT refinement nodes (REFINE_RT x 3 FI) used for every design, only for
+        designs with rSOC, or none. The reported results use {'storage': 'all', 'PVHP': 'rsoc'} (storage: run_og_refall
+        2026-12-05; PV/HP: run_g4fix_ops 2026-12-14, which interpolated with plan['rsoc']).
+    levels_case : case whose MC draws give the grid levels (default: first case; both pools have the same tariff draws).
+    """
+    refine = refine or {c: 'all' for c in case_dirs}
+    grid_dirs = {c: os.path.join(d, 'operation_grid') for c, d in case_dirs.items()}
+    plan, fixes, base = design_plan(case_dirs)
+    lc = levels_case or next(iter(case_dirs))
+    draws = load_blend(case_dirs[lc], lc, n_runs, seed)['draws']
+    levels = grid_levels(draws)
+    vpts = validation_draws(draws, n=5, seed=7)
+    want = pd.Series([refine.get(c) == 'all' or (refine.get(c) == 'rsoc' and bool(r)) for (c, _), r in plan['rsoc'].items()],
+                     index=plan.index)
+    plan_mc = plan.assign(rsoc=want)                                      # nodes used in the MC of each case
+    need = want.groupby([plan['owner_case'], plan['owner_design']]).any()  # refinement runs of the owner
+    plan_jobs = plan.assign(rsoc=[bool(need[(oc, od)]) for oc, od in zip(plan['owner_case'], plan['owner_design'])])
+    vd = [d for d in validation_designs if d in plan.index.get_level_values('design')]
+    jobs = pd.concat([job_list(plan, grid_points(levels), vpts, representative=[], validation_designs=vd),
+                      extra_jobs(plan_jobs, levels)], ignore_index=True)
+    ctxs = {c: make_district(case_dirs[c], grid_dirs[c], qb_file) for c in case_dirs}
+    print('grid levels', levels, '| REHO jobs', len(jobs), jobs.groupby('stage').size().to_dict())
+    if run_reho:
+        run_jobs(ctxs, fixes, jobs)
+    recs = records_table(ctxs, plan, base, gc.DEFAULT_CONTEXTS, case_dirs)
+    era = next(iter(ctxs.values())).era
+    return {c: mc_case(c, case_dirs[c], recs, plan_mc, levels, era, gc.DEFAULT_CONTEXTS, n_runs, seed,
+                       out_dir=grid_dirs[c], tag=tag) for c in case_dirs}
 
 
 def run_jobs(ctxs, fixes, jobs, stages=None):

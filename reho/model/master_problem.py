@@ -779,6 +779,9 @@ class MasterProblem:
             print_logs=self.method['print_logs'],
             options={'rel_boundtol': 1e-12},
             evals=('option show_boundtol 0;', 'option abs_boundtol 1e-10;'),
+            solver_threads=self.method.get('solver_threads'),
+            solver_seed=self.method.get('solver_seed'),
+            solver_mipgap=self.method.get('solver_mipgap'),
         )
         ampl_MP.read('master_problem.mod')
 

@@ -28,6 +28,7 @@ python reproduce_LG_checks.py <new reference.pickle>      (about 20 min; refuses
 import contextlib
 import hashlib
 import io
+import json
 import os
 import pickle
 import platform
@@ -50,8 +51,13 @@ import energy_storage_distributions as esd
 XLSX = os.path.join(SCRIPTS_DIR, 'uncertainty', 'energy_storage_parameters.xlsx')
 FIG_DIR = os.path.join(HERE, '..', 'talk_2026-12', 'figures_LG')                       # originals, only read
 DISTRICTS = ['Urban', 'HighRise', 'LowRise', 'Countryside']
-POOLS = {**{(d, 'QUICK'): f'results/{d}10_quick_cp0.01' for d in DISTRICTS}, ('LowRise', 'FULL'): 'results/LowRise10_unc_storage'}
-REDISPATCH_PICKLE = 'results/LowRise10_unc_storage/operation_grid/alpha_LG_redispatch_LowRise.pickle'
+ROOT = abr.RESULTS_ROOT                                                                   # env GENGFU_RESULTS_ROOT
+POOLS = {**{(d, 'QUICK'): f'{ROOT}/{d}10_quick_cp0.01' for d in DISTRICTS}, ('LowRise', 'FULL'): f'{ROOT}/LowRise10_unc_storage'}
+REDISPATCH_PICKLE = f'{ROOT}/LowRise10_unc_storage/operation_grid/alpha_LG_redispatch_LowRise.pickle'
+REFERENCE_RUN = f'{ROOT}/LG_reproducibility/LG_checks_reference.pickle'                    # written by write_outputs
+REFERENCE_VALUES = 'results/LG_reproducibility/LG_reference_values.json'                  # in git: numbers of 2026-12-17
+TOL_SAME = 1e-9                     # same machine, same versions: identical
+TOL_OTHER = {'L': 0.05, 'G': 0.05, 'TOTEX_mean': 0.05, 'TOTEX_median': 0.05, 'TOTEX_lo': 0.05, 'TOTEX_hi': 0.05}   # CHF/m2/yr
 REDISPATCH_JOBS = [(c, k, 'fit1000') for c in abr.CASES for k in ('baseline', 'envelope', 'grid')] + \
                   [(c, k, 'fit10000') for c in abr.CASES for k in ('baseline', 'envelope')]
 SEEDS = {'draws_fit': (42, 1000), 'draws_search_10000': (4242, 10000), 'draws_fresh': (777, 10000),
@@ -440,6 +446,70 @@ def manifest():
             'versions': {'python': platform.python_version(), 'numpy': np.__version__, 'scipy': scipy.__version__,
                          'pandas': pd.__version__, 'matplotlib': matplotlib.__version__, 'platform': platform.platform()},
             'blas_threads_per_process': {'pools': 3, 'redispatch': 2}}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# outputs of a run from scratch (notebook 01, step 5) and comparison with the numbers of 2026-12-17 (notebook 03)
+# ---------------------------------------------------------------------------------------------------------------------
+def write_outputs(R):
+    """The pickles that notebook 02 reads, from compute_all(): alpha_LG_sweep_20 / alpha_LG_unlimited_20 per pool,
+    the re-dispatch pickle and the reference run (draws and every number). Existing files are kept."""
+    out = []
+    for key, f in POOLS.items():
+        for name, obj in (('alpha_LG_sweep_20', R['pools'][key]['max3']), ('alpha_LG_unlimited_20', R['pools'][key]['saved'])):
+            p = path(f'{f}/{name}.pickle')
+            if not os.path.exists(p):
+                out.append(save_new(obj, p))
+    for p, obj in ((path(REDISPATCH_PICKLE), R['redispatch']), (path(REFERENCE_RUN), {**R, 'manifest': manifest()})):
+        if not os.path.exists(p):
+            out.append(save_new(obj, p))
+    return out
+
+
+VALUE_COLUMNS = ['TOTEX_mean', 'TOTEX_median', 'TOTEX_lo', 'TOTEX_hi', 'L', 'G']
+
+
+def reference_values(R):
+    """Small, version-independent summary of a reference run: per pool and re-dispatch job the KPIs of every design
+    and of the quadrant blends (with their weights). Saved as JSON in git (LG_reference_values.json)."""
+    def tab(df, blend=False):
+        cols = [c for c in VALUE_COLUMNS if c in df.columns] + (['blend'] if blend and 'blend' in df.columns else [])
+        return {str(i): {c: (v if isinstance(v, str) else float(v)) for c, v in row.items()} for i, row in df[cols].iterrows()}
+    out = {'pools': {}, 'redispatch': {}}
+    for k in KEYS:
+        s = R['pools'][k]['saved']
+        out['pools'][' '.join(k)] = {'anchor': R['pools'][k]['anchor'], 'designs': tab(s['designs']),
+                                     'quadrant': tab(s['quadrant'], blend=True)}
+    for j in REDISPATCH_JOBS:
+        r = R['redispatch'][j]
+        out['redispatch'][' '.join(j)] = {'designs': tab(r['designs']), 'quadrant': tab(r['quadrant'], blend=True)}
+    return out
+
+
+def compare_reference_values(R, ref=None):
+    """Recomputed run against LG_reference_values.json. One row per number: absolute difference and the tier it
+    passes ('same machine' <= TOL_SAME, 'other machine' <= TOL_OTHER, else 'differs'); missing designs are listed
+    (another machine can find other designs, so other G-codes)."""
+    ref = ref or json.load(open(path(REFERENCE_VALUES), encoding='utf-8'))
+    new = reference_values(R)
+    rows = []
+    for part in ('pools', 'redispatch'):
+        for key, r in ref[part].items():
+            n = new[part].get(key, {})
+            for tbl in ('designs', 'quadrant'):
+                for i, vals in r[tbl].items():
+                    for c, v in vals.items():
+                        x = n.get(tbl, {}).get(i, {}).get(c)
+                        if isinstance(v, str):
+                            d, tier = (None, 'same' if x == v else ('missing' if x is None else 'differs'))
+                        elif x is None:
+                            d, tier = None, 'missing'
+                        else:
+                            d = abs(x - v)
+                            tier = 'same machine' if d <= TOL_SAME else 'other machine' if d <= TOL_OTHER.get(c, 0.05) else 'differs'
+                        rows.append({'part': part, 'key': key, 'table': tbl, 'row': i, 'column': c, 'reference': v,
+                                     'recomputed': x, 'abs_diff': d, 'tier': tier})
+    return pd.DataFrame(rows)
 
 
 def save_new(obj, f):

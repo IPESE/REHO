@@ -197,7 +197,9 @@ class SubProblem:
         reho.model.ampl_interface.BUILDING_UNIT_MODELS : registry of technology model files.
         """
         ampl = create_ampl_session(self.solver, print_logs=self.method_sp["print_logs"],
-                                   solver_threads=self.method_sp["solver_threads_SP"])
+                                   solver_threads=self.method_sp["solver_threads_SP"] or self.method_sp.get("solver_threads"),
+                                   solver_seed=self.method_sp.get("solver_seed"),
+                                   solver_mipgap=self.method_sp.get("solver_mipgap"))
 
         ampl.read("sub_problem.mod")
         ampl.read("scenario.mod")

@@ -112,7 +112,12 @@ def tech_from_distributions(uncertainty_distributions, kh_to_yr=RSOC_KH_TO_YR):
 
 DEFAULT_REHO = {'cluster': {'Location': 'Geneva', 'Attributes': ['T', 'I', 'W'], 'Periods': 10, 'PeriodDuration': 24},
                 'method': {'interperiod_storage': True, 'district-scale': True, 'parallel_computation': False,
-                           'print_logs': False},
+                           'print_logs': False,
+                           # Gurobi settings of the original runs, made explicit (2026-12-23): they ran with Gurobi
+                           # 13.0.3 defaults on a 20-core PC (threads = all cores = 20, seed 0, mipgap 1e-4). Fixing
+                           # threads gives the same search path on a PC with another number of cores (same Gurobi
+                           # version); the values equal the defaults, so the saved results stay valid
+                           'solver_threads': 20, 'solver_seed': 0, 'solver_mipgap': 1e-4},
                 'DW_params': {'max_iter': 2},
                 'other_grids': {'Hydrogen': {'Cost_supply_cst': 0.45, 'Cost_demand_cst': 0.25}, 'Biomethane': {},
                                 'CO2': {}, 'Heat': {'Cost_supply_cst': 0.15, 'Cost_demand_cst': 0.00}},
@@ -283,20 +288,40 @@ def load_buildings(district_id, qb_file=None, qbuildings_data=None, buildings=No
     return qbd
 
 
+SOLVER_KEYS = ('solver_threads', 'solver_seed', 'solver_mipgap')
+
+
+def environment():
+    """Versions that can change a REHO result (recorded, not compared)."""
+    from importlib import metadata
+    import platform
+    v = {'python': platform.python_version(), 'platform': platform.platform(), 'processor': platform.processor(),
+         'cpu_count': os.cpu_count()}
+    for p in ('REHO', 'amplpy', 'ampl-module-base', 'ampl-module-gurobi', 'numpy', 'pandas', 'scipy'):
+        try:
+            v[p] = metadata.version(p)
+        except metadata.PackageNotFoundError:
+            v[p] = None
+    return v
+
+
 def check_settings(out_dir, district_id, qbd, cfg, tech, ref):
-    """out_dir belongs to ONE set of inputs: refuse to reuse its pickles if buildings / weather / costs changed."""
+    """out_dir belongs to ONE set of inputs: refuse to reuse its pickles if buildings / weather / costs / solver
+    settings changed. Folders made before the 'solver' key existed are not checked for it."""
     now = {'district': district_id, 'egids': [str(b['egid']) for b in qbd['buildings_data'].values()],
            'cluster': cfg['cluster'], 'tech': tech, 'reference_context': ref, 'DW_params': cfg['DW_params'],
-           'comfort_penalty': cfg.get('comfort_penalty')}       # folders made before this key existed: None (REHO default)
+           'comfort_penalty': cfg.get('comfort_penalty'),       # folders made before this key existed: None (REHO default)
+           'reuse_identical_runs': cfg.get('reuse_identical_runs', False),
+           'solver': {k: cfg['method'].get(k) for k in SOLVER_KEYS}}
     f = os.path.join(out_dir, 'settings.pickle')
     if os.path.exists(f):
         old = pickle.load(open(f, 'rb'))
-        diff = [k for k in now if old.get(k) != now[k]]
+        diff = [k for k in now if (k in old or k not in ('solver', 'reuse_identical_runs')) and old.get(k) != now[k]]
         if diff:
             raise ValueError(f'{out_dir} was made with other inputs ({diff}); use a new out_dir')
     else:
         with open(f, 'wb') as fh:
-            pickle.dump(now, fh)
+            pickle.dump({**now, 'environment': environment()}, fh)
 
 
 class District:

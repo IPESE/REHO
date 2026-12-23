@@ -67,7 +67,6 @@ Typical usage in a notebook (one cell per step, so you can check each output)
 
     # Define your OWN registry -- start from the default, override as needed
     TECH_REGISTRY = dict(DEFAULT_TECH_REGISTRY)
-    # TECH_REGISTRY['ptes_storage']['cinv2_role'] = 'ptes_tank_capex'  # only if it differs
 
     # STEP 1
     results_folder = 'results'
@@ -158,15 +157,6 @@ DEFAULT_TECH_REGISTRY = {
         'cinv2_role':    'ch4_tank_capex',
         'lifetime':      25.0,
     },
-    'ptes_storage': {
-        'unit_pattern':  'PTES_storage_IP',
-        'size_metric':   'PTES_storage_size',
-        'capex_metric':  'PTES_tank_CAPEX',
-        'cinv1_key':     'PTES_storage_cinv1',
-        'cinv1_default': 20000,
-        'cinv2_role':    'ptes_tank_capex',
-        'lifetime':      25.0,
-    },
 }
 
 
@@ -234,12 +224,6 @@ def extract_design_metrics(key_data0, cinv_defaults=None, norm_ERA=False, tech_r
         metrics[spec['size_metric']] = unit_sum(spec['unit_pattern'], 'Units_Mult')
         metrics[spec['capex_metric']] = unit_capex(spec['unit_pattern'])
         cinv[spec['cinv1_key']] = spec['cinv1_default']
-
-    # PTES_conv is intentionally NOT in the registry (not an uncertain/swept
-    # technology) -- it's still tracked here for visibility, and its cost
-    # automatically ends up inside CAPEX_fixed downstream (CAPEX_fixed =
-    # CAPEX - sum(registered tech CAPEX)), with no special-casing needed.
-    metrics['PTES_conv_CAPEX'] = unit_capex('PTES_conv_IP')
 
     # Extract economics dataframe
     df_Economics = p['df_Economics']
@@ -494,7 +478,7 @@ def get_results(results_folder, all_results, filter=None, per_x_m2=1, norm_ERA=T
                     norm_fac = ERA_tot if norm_ERA else 1
 
                     storage_elec_out_tot = 0
-                    for stor in ['rSOC', 'PTES', 'Battery']:
+                    for stor in ['rSOC', 'Battery']:
                         storage_elec_out_tot += df_annuals_elec[df_annuals_elec.index.to_series().astype(str).str.contains(stor)]['Supply_MWh'].sum()
 
                     CAPEX_tot_storage = 0
@@ -525,12 +509,6 @@ def get_results(results_folder, all_results, filter=None, per_x_m2=1, norm_ERA=T
                         else:
                             techno = 'Batt'
 
-                    if techno == 'PTES' and df_unit[(df_unit.index.to_series().astype(str).str.contains("PTES_conv"))]['Units_Mult'].sum() <= 0:
-                        if df_unit[(df_unit.index.to_series().astype(str).str.contains("Battery_IP"))]['Units_Mult'].sum() <= 0:
-                            techno = 'PV-HP'
-                        else:
-                            techno = 'Batt'
-
                     if techno == 'Batt' and df_unit[(df_unit.index.to_series().astype(str).str.contains("Battery_IP"))]['Units_Mult'].sum() <= 0:
                         techno = 'PV-HP'
 
@@ -553,8 +531,6 @@ def get_results(results_folder, all_results, filter=None, per_x_m2=1, norm_ERA=T
                         'PV_mult': df_unit[df_unit.index.to_series().astype(str).str.contains("PV")]['Units_Mult'].sum() / norm_fac * per_x_m2,
                         'burner_mult': df_unit[df_unit.index.to_series().astype(str).str.contains("NG_Boiler")]['Units_Mult'].sum() / norm_fac * per_x_m2,
                         'rSOC_mult': df_unit[(df_unit.index.to_series().astype(str).str.contains("rSOC"))]['Units_Mult'].sum() / norm_fac * per_x_m2,
-                        'PTES_mult': df_unit[(df_unit.index.to_series().astype(str).str.contains("PTES_conv"))]['Units_Mult'].sum() / norm_fac * per_x_m2,
-                        'PTES_storage_mult': df_unit[(df_unit.index.to_series().astype(str).str.contains("PTES_storage"))]['Units_Mult'].sum() / norm_fac * per_x_m2,
                         'HP_mult': df_unit[df_unit.index.to_series().astype(str).str.contains("HeatPump")]['Units_Mult'].sum() / norm_fac * per_x_m2,
                         'MTR_mult': df_unit[df_unit.index.to_series().astype(str).str.contains("MTR")]['Units_Mult'].sum() / norm_fac * per_x_m2,
                         'Bat_mult': df_unit[df_unit.index.to_series().astype(str).str.contains("Battery_IP")]['Units_Mult'].sum() / norm_fac * per_x_m2,
@@ -597,7 +573,7 @@ def get_results(results_folder, all_results, filter=None, per_x_m2=1, norm_ERA=T
     # (from df_Performance's 'Network' row), so they are NOT recomputed here.
     if not summary_df.empty:
         # CAPEX_fixed = total CAPEX minus every REGISTERED technology's CAPEX,
-        # generically -- whatever isn't in tech_registry (e.g. PTES_conv)
+        # generically -- whatever isn't in tech_registry
         # automatically stays inside CAPEX_fixed, with no special-casing.
         tech_capex_cols = [spec['capex_metric'] for spec in tech_registry.values()]
         summary_df['CAPEX_fixed'] = summary_df['CAPEX'] - summary_df[tech_capex_cols].sum(axis=1)
@@ -926,7 +902,7 @@ def plot_uncertainty_band(
         ax.plot(x, df_summary['y_baseline'], linestyle="--", marker="o", color="#833d5e", lw=1.5, label=baseline_label)
 
     if by_techno is not None:
-        techno_palette = {"PV-HP": "blue", "Batt": "green", "PTES": "red", "rSOC": "yellow"}
+        techno_palette = {"PV-HP": "blue", "Batt": "green", "rSOC": "yellow"}
         for techno in list(by_techno.keys()):
             to_plot = df_summary[df_summary['techno'] == techno]
             ax.scatter(to_plot['x_baseline'], to_plot[y_KPI], marker=by_techno[techno],

@@ -17,10 +17,12 @@ One call runs every step below. REHO results are saved as they are produced and 
 again with the same out_dir (an interrupted run resumes where it stopped; nothing is ever overwritten):
 
     1. generate   TOTEX optimum + SS maximum, then every lever of KPIs_objective_link   -> pool_<lever>.pickle
+                  (all at the reference context, except the 'tariffs' lever, which optimises at other RT / FI)
     2. evaluate   every pool design re-run with fix_units at the reference context     -> pool_eval.pickle
                   (removes the operation bias of the levers: all KPIs are comparable)
     3. select     percent-based diversity selection (see select_configurations)        -> selection.pickle
     4. contexts   each selected design re-run with fix_units under every context       -> <district>_<ID>_<tech>_<ctx>_<RT>_<FI>.pickle
+                  (capacities fixed by the design; REHO re-optimises only the operation for that context's prices)
     5. summarize  get_results() on the 3 x N pickles + KPIs + figures                   -> summary_df.pickle, figures/*.html
 
 Selection rule (all thresholds are SHARES OF THE DISTRICT'S OWN POOL RANGE, so they transfer to any district):
@@ -57,7 +59,7 @@ from reho.model.reho import *  # noqa: F401,F403  (REHO, infrastructure)
 
 DEFAULT_CONTEXTS = {'attractive': {'RT': 0.20, 'FI': 0.15},
                     'baseline': {'RT': 0.30, 'FI': 0.10},
-                    'harsh': {'RT': 0.04, 'FI': 0.02}}
+                    'harsh': {'RT': 0.40, 'FI': 0.02}}
 
 # Which KPI each uncertain variable acts on (used for the "uncertain variable" subplots and kept in the outputs).
 DEFAULT_UNCERTAIN_VAR_LINK = {'electricity_feed_in': 'el_export',      # keys = parameter ids of
@@ -114,7 +116,18 @@ DEFAULT_REHO = {'cluster': {'Location': 'Geneva', 'Attributes': ['T', 'I', 'W'],
                 'DW_params': {'max_iter': 2},
                 'other_grids': {'Hydrogen': {'Cost_supply_cst': 0.45, 'Cost_demand_cst': 0.25}, 'Biomethane': {},
                                 'CO2': {}, 'Heat': {'Cost_supply_cst': 0.15, 'Cost_demand_cst': 0.00}},
-                'ss_objective': 'GWP_OP', 'solver': 'gurobi'}
+                'ss_objective': 'GWP_OP', 'solver': 'gurobi',
+                # Comfort penalty [CHF per degC below the comfort temperature per hour per m2 ERA], sent to REHO as
+                # T_penality[h] = comfort_penalty x ERA[h]. REHO's default (None here) is 3 CHF/degC/h PER BUILDING:
+                # above ~15 000 m2 ERA heating costs more than the penalty and the optimum under-heats the building.
+                # 0.01 = REHO's default for a 300 m2 building, the same for every m2 of every building.
+                'comfort_penalty': 0.01,
+                # Skip REHO runs whose result is already known (2026-12-02, checked on LowRise10_gc / _quick_cp0.01:
+                # selection KPIs identical to < 1e-4). (a) evaluate_pool: designs generated with the TOTEX objective
+                # at the reference context (anchor totex_opt, 'sizes' runs except roof_share) are copied, not re-solved.
+                # (b) run_contexts: the reference-context run of a selected design is its pool_eval result.
+                # Only the hourly dispatch can differ (degenerate optimum, same costs). False = old behaviour.
+                'reuse_identical_runs': True}
 
 KEEP_UNITS = ['PV', 'HeatPump_Air', 'Battery_district', 'rSOC_district', 'CH4_storage_IP_district', 'WaterTankSH',
               'WaterTankDHW', 'ElectricalHeater_SH', 'ElectricalHeater_DHW', 'MTR_district', 'Compressor_IP_district',
@@ -205,12 +218,20 @@ def generate_config(district_id, uncertain_var_link=None, KPIs_objective_link=No
     ctx = District(district_id, qbd, out_dir, contexts[reference_context], tech, cfg)
     out = {}
 
-    # 1. generate the pool: TOTEX optimum, SS maximum, then every lever of KPIs_objective_link       (REHO)
+    # 1. generate the pool: TOTEX optimum + SS maximum (reference context), then every lever of KPIs_objective_link
+    #    (all designs are made at the reference context; their capacities are then fixed in every context)  (REHO)
     ctx.generate_pool(levers)
 
     # 2. evaluate every pool design with fix_units at the reference context -> comparable KPIs        (REHO)
-    ctx.evaluate_pool()
+    ctx.evaluate_pool(levers)
     pool = ctx.load('pool_eval')
+    # only the designs of the CURRENT lever specification (out_dir may hold designs of earlier, larger lever sets)
+    wanted = design_codes(levers)
+    stale = [k for k in pool['results'] if k not in wanted]
+    if stale:
+        print(f'{len(stale)} designs in {out_dir} are not in the current lever specification and are left out:', stale)
+    pool = {'results': {k: r for k, r in pool['results'].items() if k in wanted},
+            'meta': {k: m for k, m in pool['meta'].items() if k in wanted}}
     T = pool_table(pool['results'], ctx.era, levers)
     failed = {k: m['error'] for k, m in pool['meta'].items() if 'error' in m}
     if failed:
@@ -265,7 +286,8 @@ def load_buildings(district_id, qb_file=None, qbuildings_data=None, buildings=No
 def check_settings(out_dir, district_id, qbd, cfg, tech, ref):
     """out_dir belongs to ONE set of inputs: refuse to reuse its pickles if buildings / weather / costs changed."""
     now = {'district': district_id, 'egids': [str(b['egid']) for b in qbd['buildings_data'].values()],
-           'cluster': cfg['cluster'], 'tech': tech, 'reference_context': ref, 'DW_params': cfg['DW_params']}
+           'cluster': cfg['cluster'], 'tech': tech, 'reference_context': ref, 'DW_params': cfg['DW_params'],
+           'comfort_penalty': cfg.get('comfort_penalty')}       # folders made before this key existed: None (REHO default)
     f = os.path.join(out_dir, 'settings.pickle')
     if os.path.exists(f):
         old = pickle.load(open(f, 'rb'))
@@ -336,8 +358,12 @@ class District:
         qbd = copy.deepcopy(self.qb)
         for b in qbd['buildings_data'].values():
             b['SolarRoofArea'] *= roof_share
-        reho = REHO(qbuildings_data=qbd, units=units, grids=grids, cluster=self.cfg['cluster'], scenario=scenario,
-                    method=m, DW_params=self.cfg['DW_params'], solver=self.cfg['solver'])
+        cp = self.cfg.get('comfort_penalty')
+        # one value per building, in the order of buildings_data (= REHO's House order, split per sub-problem)
+        parameters = None if cp is None else {
+            'T_penality': np.array([cp * float(b['ERA']) for b in qbd['buildings_data'].values()])}
+        reho = REHO(qbuildings_data=qbd, units=units, grids=grids, parameters=parameters, cluster=self.cfg['cluster'],
+                    scenario=scenario, method=m, DW_params=self.cfg['DW_params'], solver=self.cfg['solver'])
         if fix is not None:
             reho.df_fix_Units = fix
         return reho
@@ -428,17 +454,34 @@ class District:
         return {'rt': self.ref['RT'], 'fi': self.ref['FI']}
 
     # ---------------------------------------------------------------- step 2: evaluate (operation bias)
-    def evaluate_pool(self):
-        """Every pool design re-run with fix_units, TOTEX objective, reference context -> comparable KPIs."""
+    def evaluate_pool(self, levers):
+        """Every pool design of the current lever specification re-run with fix_units, TOTEX objective, reference
+        context -> comparable KPIs. Designs left in out_dir by other lever specifications are not evaluated."""
+        wanted = design_codes(levers)
         designs = {}
-        for f in sorted(os.listdir(self.out_dir)):
-            m = re.fullmatch(r'pool_(?!eval)(.+)\.pickle', f)
-            if m:
-                for k, r in self.load(f'pool_{m.group(1)}')['results'].items():
-                    designs[(m.group(1), str(k))] = r
+        for store in ['anchor'] + [kpi for kpi, spec in levers.items() if spec]:
+            for k, r in self.load(f'pool_{store}')['results'].items():
+                if (store, str(k)) in wanted:
+                    designs[(store, str(k))] = r
         done = set(self.load('pool_eval')['results'])
+        reuse = self.cfg.get('reuse_identical_runs', False)
+        same_run = {('anchor', ANCHOR[1])} | {(kpi, str(k)) for kpi, spec in levers.items()
+                                             if spec and spec['lever'] == 'sizes'
+                                             for k in self.load(f'pool_{kpi}')['results']
+                                             if not str(k).startswith('roof_')}   # roof runs: df_Buildings has the
+                                                                                  # reduced roof area -> re-solve
         for key, res in designs.items():
-            if key not in done:
+            if key in done:
+                continue
+            if reuse and key in same_run:
+                # generated with the TOTEX objective at the reference context -> fix_units re-run gives the same
+                # design and the same costs: store the generation result, no REHO run
+                d = self.load('pool_eval')
+                d['results'][key] = res
+                d['meta'][key] = {'lever': key[0], 'design': key[1], 'reused': 'generation run'}
+                self.dump('pool_eval', d)
+                print('pool_eval', key, 'reused from the generation run (no REHO run)')
+            else:
                 name = 'eval_' + re.sub(r'\W+', '_', '_'.join(key))
                 self.solve('pool_eval', key, self.make_reho(name, 'TOTEX', fix=fix_table(res)), name,
                            {'lever': key[0], 'design': key[1]})
@@ -459,6 +502,13 @@ class District:
         for (i, k), row in files.iterrows():
             f = os.path.join(self.out_dir, row['file'] + '.pickle')
             if os.path.exists(f):
+                continue
+            if (self.cfg.get('reuse_identical_runs', False) and row['RT'] == self.ref['RT']
+                    and row['FI'] == self.ref['FI']):
+                # reference context = the pool_eval run of this design (same fix_units, objective, prices)
+                with open(f, 'wb') as fh:
+                    pickle.dump({row['file']: {0: pool_results[Tsel.loc[i, 'key']]}}, fh)
+                print('context run -> (reused pool_eval result, no REHO run)', f)
                 continue
             try:
                 reho = self.make_reho(row['file'], 'TOTEX', rt=row['RT'], fi=row['FI'],

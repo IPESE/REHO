@@ -7,8 +7,10 @@ Second function of the workflow (after generate_config):
     Inputs   uncertainty distributions            {id: {'rv', 'p_lower', 'p_upper'}}  (supervisor's xlsx)
              configuration dataframe              summary_df of generate_config(), index (design, context):
                                                   N designs x 3 operations (one per economic context)
-    Outputs  1. CAPEX vs TOTEX plot, median and 95 % interval per design
-             2. probabilistic ranking of the designs and the blend of designs (weights)
+    Outputs  1. CAPEX vs TOTEX and CAPEX vs SS plots: median and 95 % interval per design, Monte-Carlo clouds, and
+                clouds per (design, context operation)
+             2. probabilistic ranking of the designs on TOTEX, SS and GU (shown separately); the design is chosen on
+                TOTEX only (SS and GU serve to generate diverse configurations, not to choose)
              3. low-regret decisions: regret, adaptability and lock-in of every design
 
 Method (paired Monte Carlo, supervisor's scripts/uncertainty_postprocess.py, steps 2-4)
@@ -17,25 +19,19 @@ Method (paired Monte Carlo, supervisor's scripts/uncertainty_postprocess.py, ste
 
         initial[d, r] = TOTEX[d, initial_operation, r]     operation planned at the reference context
         best[d, r]    = min_o TOTEX[d, o, r]               best of the available operations
-        cost[d, r]    = TOTEX of the operation used in the draw (see Score) or mean_o TOTEX (operation='blend')
+        cost[d, r]    = TOTEX of the operation used in the draw: by default always the baseline one
+                        (operation='baseline'); 'best' = cheapest, 'blend' = mean; SS and GU of the same operation
         optimum[r]    = min_d best[d, r]                   cheapest design with its cheapest operation
 
         adaptability[d, r] = initial - best      what re-optimising the operation recovers (>= 0)
         lock_in[d, r]      = best - optimum      what stays lost even with the best operation (>= 0)
         regret[d, r]       = cost - optimum
 
-    Score (user 2026-11-15: the blend depends on TOTEX, SS and GU): in every draw each KPI is scaled over the
-             designs to 0 (best of the draw) .. 1 (worst of the draw): TOTEX and GU lower is better, SS higher is
-             better. score[d, r] = sum_k kpi_weights[k] * scaled_k[d, r]  (0 = best on every KPI).
-             operation='best': all (design, operation) pairs are scored together and each design uses its
-             best-scoring operation in that draw (TOTEX, SS, GU of that operation); operation='blend': mean of the
-             three operations.
-    Ranking: rank of score[d, r] among the designs in each draw -> P(rank), P(best), expected rank.
-    Blend (main result, user 2026-11-14): weight of a design = share of the sampled contexts in which it has the
-             best score, w_d = P(best_d). The blend's KPIs in draw r are sum_d w_d KPI[d, r].
-    Blend (supplement): risk-averse weights from one LP over all draws, minimising
-             (1 - lambda) * mean + lambda * CVaR_alpha of the blended score regret (score - best score of the draw),
-             lambda from 0 to 1 (frontier).
+    KPIs are never combined (user 2026-12-01): TOTEX, SS and GU are ranked separately, for information.
+    Ranking, per KPI k (TOTEX and GU: lower is better, SS: higher is better): in each draw the designs are ranked on
+             k (ties share the rank) -> P(best on k) (a tie for the best splits the draw equally), expected rank on k.
+    Choice: on TOTEX only -> the design with the highest P(best TOTEX); the lowest mean / 95th-percentile TOTEX
+             regret are reported next to it. No blend of designs.
 """
 
 import copy
@@ -46,7 +42,6 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from scipy.optimize import linprog
 from scipy.spatial import ConvexHull
 
 from generate_config import BATTERY_DAILY_REGISTRY_ENTRY, TECH_COLOR   # daily battery registry entry, class colours
@@ -56,8 +51,7 @@ LAYOUT = dict(template='simple_white', font=dict(family='Arial'))
 
 
 def challenge_configurations_under_uncertainty(uncertainty_distributions, configurations, *, n_runs=1000, seed=42,
-                                               operation='best', initial_operation='baseline', kpi_weights=None,
-                                               alpha=0.9, n_frontier=11,
+                                               operation='baseline', initial_operation='baseline', kpi_weights=None,
                                                tech_registry=None, corr_factor=None, out_dir=None,
                                                postprocess_dir=None):
     """
@@ -68,17 +62,13 @@ def challenge_configurations_under_uncertainty(uncertainty_distributions, config
     configurations : DataFrame
         summary_df of generate_config(): one row per (design, context), index levels 'design' and 'context'.
     n_runs, seed : Monte-Carlo size and seed (same draws for every design).
-    operation : 'best' or 'blend'
-        How the operations of one design are used in each draw: the one with the best score, or their mean.
+    operation : a context name (default 'baseline'), 'best' or 'blend'
+        How the operations of one design are used in each draw: always the operation of that context (default: every
+        design always runs with its baseline-context dispatch, same operating rule for all designs, user decision
+        2026-12-02), the cheapest one in the draw ('best'), or their mean ('blend').
     initial_operation : str
         Context whose operation is the planned one (reference for adaptability).
-    kpi_weights : dict
-        Weight of each KPI in the score that ranks and blends the designs (normalised to sum 1).
-        Default {'TOTEX': 1/3, 'SS': 1/3, 'GU': 1/3}.
-    alpha : float in [0, 1)
-        CVaR level of the blend optimisation (share of the best draws left out of the tail).
-    n_frontier : int
-        Number of blends on the mean-regret / CVaR-regret frontier (risk weight lambda from 0 to 1).
+    kpi_weights : removed (the KPIs are no longer combined into one score); passing it raises an error.
     tech_registry, corr_factor : passed to the supervisor's pipeline (defaults: registry + daily battery,
         rSOC lifetime kh -> yr).
     out_dir : folder for the figures (HTML) and the summary table (pickle); None = nothing written.
@@ -87,25 +77,19 @@ def challenge_configurations_under_uncertainty(uncertainty_distributions, config
     Returns
     -------
     dict with
-        'summary'           one row per design: CAPEX / TOTEX median and 95 % interval, P(best), expected rank,
-                            blend weight, regret, adaptability, lock-in (mean and 95th percentile)
-        'rank_probability'  design x rank table, P(design has this rank)
-        'weights'           blend weights (sum 1): share of the draws in which each design has the best score
-        'weights_cvar'      supplement: risk-averse blend weights, minimum CVaR_alpha of the score regret (lambda = 1)
-        'frontier'          blends from minimum mean regret (lambda 0) to minimum CVaR (lambda 1): lambda, mean
-                            and CVaR of the blended regret, weight of every design
-        'low_regret'        the decisions: min mean regret, min 95th-percentile regret, blend and its regret
-        'per_draw'          design x draw tables: cost (TOTEX), SS, GU, score, regret, adaptability, lock_in, capex;
-                            blend: TOTEX / SS / GU of the blend per draw
+        'summary'           one row per design: CAPEX / TOTEX / SS median and 95 % interval, P(best) and expected rank
+                            on TOTEX, SS, GU, regret, adaptability, lock-in (mean and 95th percentile)
+        'rank_probability'  design x rank table, P(design has this TOTEX rank)
+        'p_best', 'expected_rank'  design x KPI (TOTEX, SS, GU) tables, each KPI ranked on its own
+        'choice'            the design chosen on TOTEX (highest P(best TOTEX)), its P(best TOTEX), and the designs with
+                            the lowest mean and 95th-percentile TOTEX regret
+        'per_draw'          design x draw tables: cost (TOTEX), SS, GU, regret, adaptability, lock_in, capex
         'draws'             the sampled uncertain parameters
-        'figures'           {'capex_totex', 'capex_totex_cloud', 'ranking', 'regret'} plotly figures
+        'figures'           {'capex_totex', 'capex_ss', 'capex_totex_cloud', 'capex_ss_cloud',
+                             'capex_totex_cloud_contexts', 'capex_ss_cloud_contexts', 'ranking', 'regret'}
     """
-    if operation not in ('best', 'blend'):
-        raise ValueError("operation must be 'best' or 'blend'")
-    kw = pd.Series(kpi_weights or {'TOTEX': 1 / 3, 'SS': 1 / 3, 'GU': 1 / 3}, dtype=float)
-    if not set(kw.index) <= {'TOTEX', 'SS', 'GU'} or (kw < 0).any() or kw.sum() <= 0:
-        raise ValueError("kpi_weights: non-negative weights for 'TOTEX', 'SS', 'GU'")
-    kw = (kw / kw.sum()).reindex(['TOTEX', 'SS', 'GU'], fill_value=0)
+    if kpi_weights is not None:
+        raise ValueError('kpi_weights was removed: TOTEX, SS and GU are ranked separately, never combined')
     if postprocess_dir:
         sys.path.insert(0, postprocess_dir)
     from uncertainty_postprocess import (DEFAULT_TECH_REGISTRY, compute_uncertain_economics,
@@ -122,21 +106,19 @@ def challenge_configurations_under_uncertainty(uncertainty_distributions, config
     totex = mc['TOTEX_perturbed'].to_numpy().reshape(shape)
     capex = mc['CAPEX_perturbed'].to_numpy().reshape(shape)[:, operations.index(initial_operation)]
 
-    # ---- 2. operation used in each draw and multi-KPI score (every KPI scaled per draw to 0 = best .. 1 = worst) --
+    # ---- 2. operation used in each draw: the cheapest (TOTEX) or the mean; SS and GU are those of that operation ---
     ss_do, gu_do = (np.repeat(cfg[f'{k}_kpi'].to_numpy().reshape(shape[:2])[:, :, None], n_runs, axis=2)
                     for k in ('SS', 'GU'))
-    score_of = lambda t, s_, g, axis_shape: sum(
-        kw[k] * _scale(v.reshape(-1, n_runs), low) for k, v, low in
-        (('TOTEX', t, True), ('SS', s_, False), ('GU', g, True))).reshape(axis_shape)
-    if operation == 'best':           # all (design, operation) pairs scored together, best-scoring one per design
-        score_do = score_of(totex, ss_do, gu_do, shape)
-        op = score_do.argmin(axis=1)[:, None]
+    if operation == 'best':
+        op = totex.argmin(axis=1)[:, None]
         cost, ss, gu = (np.take_along_axis(a, op, axis=1)[:, 0] for a in (totex, ss_do, gu_do))
-        score = score_do.min(axis=1)
-    else:                             # mean of the operations
+    elif operation == 'blend':
         cost, ss, gu = totex.mean(axis=1), ss_do.mean(axis=1), gu_do.mean(axis=1)
-        score = score_of(cost, ss, gu, shape[::2])
-    score_regret = score - score.min(axis=0)
+    elif operation in operations:                                        # always the operation of one context
+        i = operations.index(operation)
+        cost, ss, gu = totex[:, i], ss_do[:, i], gu_do[:, i]
+    else:
+        raise ValueError(f"operation must be 'best', 'blend' or one of {operations}")
 
     # ---- 3. cost-based regret, adaptability and lock-in ------------------------------------------------------------
     initial = totex[:, operations.index(initial_operation)]
@@ -144,17 +126,16 @@ def challenge_configurations_under_uncertainty(uncertainty_distributions, config
     optimum = best.min(axis=0)
     regret, adaptability, lock_in = cost - optimum, initial - best, best - optimum
 
-    # ---- 4. probabilistic ranking and blend ------------------------------------------------------------------------
-    rank = score.argsort(axis=0).argsort(axis=0)              # 0 = best score of the draw
+    # ---- 4. probabilistic ranking per KPI (never combined); choice on TOTEX only -----------------------------------
+    kpi_arrays = {'TOTEX': (cost, True), 'SS': (ss, False), 'GU': (gu, True)}     # (values, lower is better)
+    p_best, exp_rank = {}, {}
+    for k, (v, low) in kpi_arrays.items():
+        p_best[k], exp_rank[k] = _p_best(v, low)
+    p_best = pd.DataFrame(p_best, index=pd.Index(designs, name='design'))
+    exp_rank = pd.DataFrame(exp_rank, index=pd.Index(designs, name='design'))
+    rank = np.round(pd.DataFrame(cost).rank(axis=0, method='min').to_numpy() - 1).astype(int)   # TOTEX rank, 0 = best
     rank_probability = pd.DataFrame((rank[:, None, :] == np.arange(len(designs))[None, :, None]).mean(axis=2),
-                                    index=designs, columns=pd.RangeIndex(1, len(designs) + 1, name='rank'))
-    weights = rank_probability[1].rename('weight')                      # main blend: P(best score)
-    frontier = pd.DataFrame([_blend(score_regret, alpha, lam) for lam in np.linspace(0, 1, n_frontier)],
-                            columns=['lambda', 'regret_mean', 'regret_cvar'] + designs)
-    weights_cvar = frontier.iloc[-1][designs].rename('weight_cvar').astype(float)   # supplement: lambda = 1
-    w = weights.to_numpy()
-    blend = pd.DataFrame({'TOTEX': w @ cost, 'SS': w @ ss, 'GU': w @ gu}, index=draws['run_id'])
-    blend_regret = w @ regret
+                                    index=designs, columns=pd.RangeIndex(1, len(designs) + 1, name='rank (TOTEX)'))
 
     # ---- 5. summary table, decisions, figures ----------------------------------------------------------------------
     q = lambda a, p: np.quantile(a, p, axis=1)
@@ -162,30 +143,30 @@ def challenge_configurations_under_uncertainty(uncertainty_distributions, config
         'tech_set': cfg.xs(initial_operation, level='context')['tech_set'].reindex(designs).to_numpy(),
         'CAPEX_median': np.median(capex, axis=1), 'CAPEX_lo95': q(capex, .025), 'CAPEX_hi95': q(capex, .975),
         'TOTEX_median': np.median(cost, axis=1), 'TOTEX_lo95': q(cost, .025), 'TOTEX_hi95': q(cost, .975),
-        'SS_median': np.median(ss, axis=1), 'GU_median': np.median(gu, axis=1),
-        'score_mean': score.mean(axis=1), 'score_regret_mean': score_regret.mean(axis=1),
-        'score_regret_cvar': [_cvar(r, alpha) for r in score_regret],
-        'P_best': weights.to_numpy(), 'expected_rank': rank.mean(axis=1) + 1,
-        'weight': weights.to_numpy(), 'weight_cvar': weights_cvar.to_numpy(),
+        'SS_median': np.median(ss, axis=1), 'SS_lo95': q(ss, .025), 'SS_hi95': q(ss, .975),
+        'GU_median': np.median(gu, axis=1),
+        'P_best_TOTEX': p_best['TOTEX'].to_numpy(), 'P_best_SS': p_best['SS'].to_numpy(),
+        'P_best_GU': p_best['GU'].to_numpy(),
+        'expected_rank_TOTEX': exp_rank['TOTEX'].to_numpy(), 'expected_rank_SS': exp_rank['SS'].to_numpy(),
+        'expected_rank_GU': exp_rank['GU'].to_numpy(),
         'regret_mean': regret.mean(axis=1), 'regret_p95': q(regret, .95),
         'adaptability_mean': adaptability.mean(axis=1), 'adaptability_p95': q(adaptability, .95),
         'lock_in_mean': lock_in.mean(axis=1), 'lock_in_p95': q(lock_in, .95),
-    }, index=pd.Index(designs, name='design')).sort_values('expected_rank')
-    nonzero = lambda v: v[v > 1e-3].sort_values(ascending=False).round(3).to_dict()
-    low_regret = {'min_mean_regret': summary['regret_mean'].idxmin(), 'min_p95_regret': summary['regret_p95'].idxmin(),
-                  'kpi_weights': kw.round(3).to_dict(), 'blend': nonzero(weights),
-                  **{f'blend_{k}_median': float(blend[k].median()) for k in blend},
-                  'blend_regret_mean': float(blend_regret.mean()),
-                  'blend_regret_p95': float(np.quantile(blend_regret, .95)),
-                  'blend_cvar': nonzero(weights_cvar)}
+    }, index=pd.Index(designs, name='design')).sort_values('expected_rank_TOTEX')
+    choice = {'chosen_on_TOTEX': p_best['TOTEX'].idxmax(), 'P_best_TOTEX': float(p_best['TOTEX'].max()),
+              'lowest_mean_regret': summary['regret_mean'].idxmin(),
+              'lowest_p95_regret': summary['regret_p95'].idxmin()}
 
     frame = lambda a: pd.DataFrame(a, index=pd.Index(designs, name='design'), columns=draws['run_id'])
-    per_draw = {k: frame(v) for k, v in (('cost', cost), ('SS', ss), ('GU', gu), ('score', score), ('regret', regret),
+    per_draw = {k: frame(v) for k, v in (('cost', cost), ('SS', ss), ('GU', gu), ('regret', regret),
                                           ('adaptability', adaptability), ('lock_in', lock_in), ('capex', capex))}
-    per_draw['blend'] = blend
-    out = {'summary': summary, 'rank_probability': rank_probability, 'weights': weights, 'weights_cvar': weights_cvar,
-           'frontier': frontier, 'low_regret': low_regret, 'per_draw': per_draw, 'draws': draws,
-           'figures': _figures(summary, per_draw, kw, operation, initial_operation, n_runs)}
+    # every operation (context run) of every design in every draw: TOTEX per draw, SS fixed by the operation
+    per_draw['totex_by_operation'] = {o: frame(totex[:, i]) for i, o in enumerate(operations)}
+    per_draw['ss_by_operation'] = {o: pd.Series(ss_do[:, i, 0], index=pd.Index(designs, name='design'))
+                                   for i, o in enumerate(operations)}
+    out = {'summary': summary, 'rank_probability': rank_probability, 'p_best': p_best, 'expected_rank': exp_rank,
+           'choice': choice, 'per_draw': per_draw, 'draws': draws,
+           'figures': _figures(summary, per_draw, operation, initial_operation, n_runs)}
     if out_dir:
         os.makedirs(os.path.join(out_dir, 'figures'), exist_ok=True)
         summary.to_pickle(os.path.join(out_dir, f'challenge_summary_{operation}.pickle'))
@@ -206,6 +187,16 @@ def _complete_designs(configurations, initial_operation):
     return configurations.loc[pd.MultiIndex.from_product([full, operations], names=['design', 'context'])], full, operations
 
 
+def _p_best(v, low_is_best):
+    """v: design x draw. P(best): share of the draws in which a design is the best on this KPI, a tie for the best
+    splitting the draw equally (shares sum to 1). Expected rank: mean rank, ties sharing the average rank (1 = best)."""
+    x = v if low_is_best else -v
+    best = np.isclose(x, x.min(axis=0), rtol=0, atol=1e-9)
+    p = (best / best.sum(axis=0)).mean(axis=1)
+    r = pd.DataFrame(x).rank(axis=0, method='average').to_numpy().mean(axis=1)
+    return p, r
+
+
 def _scale(v, low_is_best):
     """Per draw (column), scale over the designs to 0 = best .. 1 = worst; 0 when all designs are equal."""
     lo, hi = v.min(axis=0), v.max(axis=0)
@@ -216,24 +207,6 @@ def _scale(v, low_is_best):
 def _cvar(x, alpha):
     """Mean of the worst (1 - alpha) share of x."""
     return np.sort(x)[int(np.floor(alpha * len(x))):].mean()
-
-
-def _blend(regret, alpha, lam):
-    """Blend weights minimising (1 - lam) * mean + lam * CVaR_alpha of the blended regret (Rockafellar-Uryasev LP).
-    Variables [w (D), t, u (R)]: min (1-lam) w.mean_regret + lam (t + sum(u) / ((1-alpha) R))
-    s.t. u_r >= w.regret_r - t, u >= 0, w >= 0, sum w = 1. Returns [lam, mean, CVaR, w...]."""
-    D, R = regret.shape
-    c = np.r_[(1 - lam) * regret.mean(axis=1), lam, np.full(R, lam / ((1 - alpha) * R))]
-    A_ub = np.hstack([regret.T, -np.ones((R, 1)), -np.eye(R)])
-    res = linprog(c, A_ub=A_ub, b_ub=np.zeros(R), A_eq=np.r_[np.ones(D), 0, np.zeros(R)][None, :], b_eq=[1],
-                  bounds=[(0, None)] * D + [(None, None)] + [(0, None)] * R, method='highs')
-    if not res.success:
-        raise RuntimeError(f'blend optimisation failed: {res.message}')
-    w = np.clip(res.x[:D], 0, None)
-    w[w < 1e-4] = 0
-    w /= w.sum()
-    b = w @ regret
-    return [lam, b.mean(), _cvar(b, alpha), *w]
 
 
 def _region95(x, y):
@@ -252,11 +225,86 @@ def _region95(x, y):
         return K[i[[0, -1]], 0], K[i[[0, -1]], 1]
 
 
-def _figures(summary, per_draw, kw, operation, initial_operation, n_runs):
+CTX_DASH = {'attractive': 'dash', 'baseline': 'solid', 'harsh': 'dot'}
+
+
+def _cloud_by_context(s, per_draw, kpi, n_runs):
+    """CAPEX vs TOTEX (or SS): every design operated as REHO found for each economic context, re-priced in every draw.
+    Colour = technology class, marker shape = context (○ baseline, △ attractive, ▽ harsh); small dots = draws,
+    larger markers = median. SS is fixed by the operation, so its cloud is a horizontal segment."""
+    from generate_config import context_styles
+    ops = list(per_draw['totex_by_operation'])
+    sym, _ = context_styles(ops)
+    classes = list(dict.fromkeys(s['tech_set']))
+    capex = per_draw['capex']
+    fig = go.Figure()
+    for o in ops:                                                       # draws
+        for d, row in s.iterrows():
+            x = capex.loc[d].to_numpy()
+            y = (per_draw['totex_by_operation'][o].loc[d].to_numpy() if kpi == 'TOTEX'
+                 else np.full(len(x), per_draw['ss_by_operation'][o].loc[d]))
+            fig.add_trace(go.Scattergl(x=x, y=y, mode='markers', showlegend=False, hoverinfo='skip',
+                                       marker=dict(size=3, color=TECH_COLOR.get(row['tech_set'], '#444'),
+                                                   opacity=0.12, symbol=sym[o])))
+    for o in ops:                                                       # medians
+        for ts, g in s.groupby('tech_set', sort=False):
+            xm = capex.loc[g.index].median(axis=1)
+            ym = (per_draw['totex_by_operation'][o].loc[g.index].median(axis=1) if kpi == 'TOTEX'
+                  else per_draw['ss_by_operation'][o].loc[g.index])
+            fig.add_trace(go.Scatter(x=xm, y=ym, mode='markers+text' if o == 'baseline' else 'markers',
+                                     text=g.index if o == 'baseline' else None, textposition='middle left',
+                                     textfont=dict(size=10), showlegend=False, customdata=list(g.index),
+                                     marker=dict(size=8, symbol=sym[o], color=TECH_COLOR.get(ts, '#444'),
+                                                 line=dict(color='black', width=0.8)),
+                                     hovertemplate=f'%{{customdata}} ({ts}, {o} operation)<br>CAPEX %{{x:.2f}}'
+                                                   f'<br>{kpi} %{{y:.2f}}<extra>median</extra>'))
+    for ts in classes:                                                  # legend: colour = technology class
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', name=ts, legendgroup='cls',
+                                 legendgrouptitle_text='colour: technology class',
+                                 marker=dict(size=10, symbol='square', color=TECH_COLOR.get(ts, '#444'))))
+    for o in ops:                                                       # legend: shape = context
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', name=f'{o} operation', legendgroup='ctx',
+                                 legendgrouptitle_text='shape: context',
+                                 marker=dict(size=10, symbol=sym[o], color='white',
+                                             line=dict(color='black', width=1.2))))
+    ylab = 'TOTEX [CHF/m²/yr]' if kpi == 'TOTEX' else 'Self-sufficiency [%]'
+    fig.update_layout(**LAYOUT, width=1250, height=720, xaxis_title='CAPEX [CHF/m²/yr]', yaxis_title=ylab,
+                      legend=dict(groupclick='toggleitem'), margin=dict(t=140),
+                      title=f'CAPEX vs {kpi} under uncertainty, every design operated as in each economic context '
+                            f'({n_runs} draws)<br><sub>capacities fixed; the three shapes use the SAME drawn prices '
+                            f'and costs and differ only by the operation (dispatch) REHO found for that context;'
+                            f'<br>small dots = draws, larger markers = median (○ baseline, △ attractive, ▽ harsh)</sub>')
+    return fig
+
+
+def _cloud(s, capex_frame, y_frame, ylab, title, shade=True):
+    """Every draw as a point, the region holding 95 % of the draws (shaded) and the median, per design."""
+    fig = go.Figure()
+    for d, row in s.iterrows():
+        c = TECH_COLOR.get(row['tech_set'], '#444')
+        x, y = capex_frame.loc[d].to_numpy(), y_frame.loc[d].to_numpy()
+        fig.add_trace(go.Scattergl(x=x, y=y, mode='markers', marker=dict(size=3, color=c, opacity=0.15),
+                                   legendgroup=row['tech_set'], showlegend=False, hoverinfo='skip'))
+        if shade:
+            hx, hy = _region95(x, y)
+            fig.add_trace(go.Scatter(x=hx, y=hy, mode='lines', fill='toself', fillcolor=c, opacity=0.25,
+                                     line=dict(color=c, width=1), legendgroup=row['tech_set'], showlegend=False,
+                                     hoverinfo='skip'))
+    for ts, g in s.groupby('tech_set', sort=False):
+        fig.add_trace(go.Scatter(x=capex_frame.loc[g.index].median(axis=1), y=y_frame.loc[g.index].median(axis=1),
+                                 mode='markers+text', text=g.index, textposition='top right', name=ts, legendgroup=ts,
+                                 marker=dict(size=10, color=TECH_COLOR.get(ts, '#444'), line=dict(color='black', width=1)),
+                                 hovertemplate='%{text}<br>CAPEX %{x:.2f}<br>%{y:.2f}<extra>median</extra>'))
+    fig.update_layout(**LAYOUT, width=1000, height=650, xaxis_title='CAPEX [CHF/m²/yr]', yaxis_title=ylab, title=title)
+    return fig
+
+
+def _figures(summary, per_draw, operation, initial_operation, n_runs):
     s = summary
     kpi_frames = {'TOTEX': per_draw['cost'], 'SS': per_draw['SS'], 'GU': per_draw['GU']}
-    capex_frame, blend = per_draw['capex'], per_draw['blend']
-    op_text = 'best operation per draw' if operation == 'best' else 'mean of the operations'
+    capex_frame = per_draw['capex']
+    op_text = {'best': 'cheapest of the 3 context operations in each draw',
+               'blend': 'mean of the 3 context operations'}.get(operation, f'operation of the {operation} context')
     figs = {}
 
     def class_traces(fig, x, y, err_x, err_y):
@@ -274,55 +322,53 @@ def _figures(summary, per_draw, kw, operation, initial_operation, n_runs):
     fig = go.Figure()
     class_traces(fig, 'CAPEX_median', 'TOTEX_median', ('CAPEX_lo95', 'CAPEX_hi95'), ('TOTEX_lo95', 'TOTEX_hi95'))
     fig.update_layout(**LAYOUT, width=1000, height=650, xaxis_title='CAPEX [CHF/m²/yr]', yaxis_title='TOTEX [CHF/m²/yr]',
-                      title=f'CAPEX vs TOTEX under uncertainty: median and 95 % interval ({n_runs} draws, {op_text})')
+                      title=f'CAPEX vs TOTEX under uncertainty: median and 95 % interval<br><sub>{n_runs} draws, {op_text}</sub>')
     figs['capex_totex'] = fig
 
-    # 1b. CAPEX vs TOTEX: every draw as a point, the region holding 95 % of the draws, and the median
+    # 1a'. CAPEX vs SS: median and 95 % interval (SS changes with the operation used in each draw)
     fig = go.Figure()
-    for d, row in s.iterrows():
-        c = TECH_COLOR.get(row['tech_set'], '#444')
-        x, y = capex_frame.loc[d].to_numpy(), kpi_frames['TOTEX'].loc[d].to_numpy()
-        fig.add_trace(go.Scattergl(x=x, y=y, mode='markers', marker=dict(size=3, color=c, opacity=0.15),
-                                   legendgroup=row['tech_set'], showlegend=False, hoverinfo='skip'))
-        hx, hy = _region95(x, y)
-        fig.add_trace(go.Scatter(x=hx, y=hy, mode='lines', fill='toself', fillcolor=c, opacity=0.25,
-                                 line=dict(color=c, width=1), legendgroup=row['tech_set'], showlegend=False,
-                                 hoverinfo='skip'))
-    for ts, g in s.groupby('tech_set', sort=False):
-        fig.add_trace(go.Scatter(x=g['CAPEX_median'], y=g['TOTEX_median'], mode='markers+text', text=g.index,
-                                 textposition='top right', name=ts, legendgroup=ts,
-                                 marker=dict(size=10, color=TECH_COLOR.get(ts, '#444'), line=dict(color='black', width=1)),
-                                 hovertemplate='%{text}<br>CAPEX %{x:.2f}<br>TOTEX %{y:.2f}<extra>median</extra>'))
-    fig.update_layout(**LAYOUT, width=1000, height=650, xaxis_title='CAPEX [CHF/m²/yr]', yaxis_title='TOTEX [CHF/m²/yr]',
-                      title=f'CAPEX vs TOTEX under uncertainty ({n_runs} draws, {op_text})<br><sub>dots = draws, '
-                            f'shaded = region holding 95 % of the draws, large marker = median</sub>')
+    class_traces(fig, 'CAPEX_median', 'SS_median', ('CAPEX_lo95', 'CAPEX_hi95'), ('SS_lo95', 'SS_hi95'))
+    fig.update_layout(**LAYOUT, width=1000, height=650, xaxis_title='CAPEX [CHF/m²/yr]', yaxis_title='Self-sufficiency [%]',
+                      title=f'CAPEX vs SS under uncertainty: median and 95 % interval<br><sub>{n_runs} draws, {op_text}</sub>')
+    figs['capex_ss'] = fig
+
+    # 1b. CAPEX vs TOTEX (and SS): every draw as a point, the region holding 95 % of the draws, and the median
+    sub = (f'<br><sub>dots = draws, shaded = convex hull of the 95 % of draws closest to the median, '
+           f'large marker = median</sub>')
+    fig = _cloud(s, capex_frame, kpi_frames['TOTEX'], 'TOTEX [CHF/m²/yr]',
+                 f'CAPEX vs TOTEX under uncertainty{sub[:-6]};<br>{n_runs} draws, {op_text}</sub>')
+    # SS only takes the values of the operations a design uses -> no 95 % region (it would join separate levels)
+    figs['capex_ss_cloud'] = _cloud(s, capex_frame, kpi_frames['SS'], 'Self-sufficiency [%]',
+                                    f'CAPEX vs SS under uncertainty<br><sub>{n_runs} draws, {op_text};<br>dots = draws, '
+                                    f'large marker = median; a design with two levels switches between two operations'
+                                    f'</sub>', shade=False)
     figs['capex_totex_cloud'] = fig
 
-    # 2. probabilistic ranking and blend (main result): weight = P(best score) | TOTEX, SS, GU
-    #    of every design and of the blend, one row per design (sorted by expected rank), blend on top
+    # 1c. same cloud, one per (design, context): the design operated as in each economic context
+    figs['capex_totex_cloud_contexts'] = _cloud_by_context(s, per_draw, 'TOTEX', n_runs)
+    figs['capex_ss_cloud_contexts'] = _cloud_by_context(s, per_draw, 'SS', n_runs)
+
+    # 2. probabilistic ranking, one KPI at a time: P(best TOTEX), P(best SS), P(best GU) | TOTEX, SS, GU of every design,
+    #    one row per design sorted by expected TOTEX rank (the choice is made on TOTEX only)
     order = list(s.index)
-    blend_label = 'BLEND'
-    rows = [blend_label] + order                                      # top to bottom
-    kw_text = ', '.join(f'{k} {v:.0%}' for k, v in kw.items() if v > 0)
+    rows = order                                                      # top to bottom
     units = {'TOTEX': 'TOTEX [CHF/m²/yr]', 'SS': 'SS [%]', 'GU': 'GU [-]'}
     fig = make_subplots(rows=1, cols=4, column_widths=[0.16, 0.3, 0.27, 0.27], shared_yaxes=True,
                         horizontal_spacing=0.025,
-                        subplot_titles=['Blend weight = P(best score)', units['TOTEX'] + ' (box)',
+                        subplot_titles=['P(best) on each KPI', units['TOTEX'] + ' (box)',
                                         units['SS'] + ' (dot area = share of draws)',
                                         units['GU'] + ' (dot area = share of draws)'])
-    fig.add_trace(go.Bar(y=[blend_label], x=[0], orientation='h', showlegend=False, hoverinfo='skip'), row=1, col=1)
-    w = s['weight']
-    fig.add_trace(go.Bar(y=order, x=w, orientation='h', showlegend=False, text=[f'{v:.0%}' if v > 0.005 else ''
-                                                                               for v in w], textposition='outside',
-                         marker_color=[TECH_COLOR.get(t, '#444') for t in s['tech_set']],
-                         hovertemplate='%{y}: %{x:.1%}<extra></extra>'), row=1, col=1)
+    for k, c in (('TOTEX', '#1f4e9c'), ('SS', '#2ca02c'), ('GU', '#ff7f0e')):          # one bar per KPI, not mixed
+        fig.add_trace(go.Bar(y=order, x=s[f'P_best_{k}'], orientation='h', name=f'P(best {k})', marker_color=c,
+                             legendgroup='pbest', hovertemplate=f'%{{y}}: P(best {k}) %{{x:.1%}}<extra></extra>'),
+                      row=1, col=1)
     # TOTEX varies continuously over the draws -> box; SS and GU only take the values of the operations used ->
     # one dot per value, area = share of the draws
     series = lambda k: [(d, kpi_frames[k].loc[d].to_numpy(), TECH_COLOR.get(s.loc[d, 'tech_set'], '#444'))
-                        for d in order] + [(blend_label, blend[k].to_numpy(), 'black')]
+                        for d in order]
     for d, v, c in series('TOTEX'):
         fig.add_trace(go.Box(x=v, y=[d] * len(v), orientation='h', name=d, showlegend=False, boxpoints=False,
-                             marker_color=c, line=dict(width=2 if d == blend_label else 1)), row=1, col=2)
+                             marker_color=c, line=dict(width=1)), row=1, col=2)
     for j, (k, nd) in enumerate((('SS', 1), ('GU', 2)), start=3):
         for d, v, c in series(k):
             share = pd.Series(v.round(nd)).value_counts(normalize=True)
@@ -332,16 +378,19 @@ def _figures(summary, per_draw, kw, operation, initial_operation, n_runs):
                                      customdata=share.to_numpy(),
                                      hovertemplate=f'{d}: %{{x}} in %{{customdata:.0%}} of the draws<extra></extra>'),
                           row=1, col=j)
-    mix = ' + '.join(f'{v:.0%} {d}' for d, v in w.sort_values(ascending=False).items() if v > 0.005)
     for ts in dict.fromkeys(s['tech_set']):                          # legend: technology classes
         fig.add_trace(go.Scatter(x=[None], y=[None], mode='markers', name=ts,
                                  marker=dict(size=10, symbol='square', color=TECH_COLOR.get(ts, '#444'))), row=1, col=1)
     fig.update_yaxes(categoryorder='array', categoryarray=rows[::-1])
-    fig.update_xaxes(tickformat='.0%', range=[0, min(1, 1.35 * w.max())], row=1, col=1)
-    fig.update_layout(**LAYOUT, width=1400, height=170 + 30 * len(rows),
+    pmax = s[['P_best_TOTEX', 'P_best_SS', 'P_best_GU']].to_numpy().max()
+    fig.update_xaxes(tickformat='.0%', range=[0, min(1, 1.2 * pmax)], row=1, col=1)
+    fig.update_layout(**LAYOUT, width=1400, height=170 + 34 * len(rows), barmode='group',
                       legend=dict(orientation='h', x=0.5, y=-0.12),
-                      title=f'Probabilistic ranking and blend on TOTEX, SS and GU ({n_runs} sampled contexts, {op_text}; '
-                            f'score weights {kw_text})<br>BLEND = {mix}', margin=dict(t=120))
+                      title=f'Probabilistic ranking, each KPI on its own ({n_runs} Monte-Carlo draws, {op_text})'
+                            f'<br><sub>P(best) per KPI (TOTEX, GU lower is better, SS higher is better; ties share the '
+                            f'draw); designs sorted by expected TOTEX rank; chosen on TOTEX: '
+                            f'{s["P_best_TOTEX"].idxmax()} (P(best TOTEX) {s["P_best_TOTEX"].max():.0%})</sub>',
+                      margin=dict(t=120))
     figs['ranking'] = fig
 
     # 3. adaptability vs lock-in (mean, whisker to the 95th percentile)
